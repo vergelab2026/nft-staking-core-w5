@@ -4,10 +4,11 @@ use mpl_core::{
     accounts::{BaseAssetV1, BaseCollectionV1}, 
     fetch_plugin, 
     instructions::{AddPluginV1CpiBuilder, UpdatePluginV1CpiBuilder}, 
-    types::{Attribute, Attributes, FreezeDelegate, Plugin, PluginAuthority, PluginType, UpdateAuthority}
+    types::{Attribute, Attributes, BurnDelegate, FreezeDelegate, Plugin, PluginAuthority, PluginType, UpdateAuthority}
 };
 use crate::state::Config;
 use crate::errors::StakingError;
+use crate::utils::update_total_staked;
 
 #[derive(Accounts)]
 pub struct Stake<'info> {
@@ -156,6 +157,30 @@ impl<'info> Stake<'info> {
                     .invoke_signed(&[signer_seeds])?;
             }
         }
+
+        // Add the BurnDelegate plugin (first stake only) so the program can burn the NFT later
+        if fetch_plugin::<BaseAssetV1, BurnDelegate>(&self.nft.to_account_info(), PluginType::BurnDelegate).is_err() {
+            AddPluginV1CpiBuilder::new(&self.mpl_core_program.to_account_info())
+                .asset(&self.nft.to_account_info())
+                .collection(Some(&self.collection.to_account_info()))
+                .payer(&self.user.to_account_info())
+                .authority(Some(&self.user.to_account_info()))
+                .system_program(&self.system_program.to_account_info())
+                .plugin(Plugin::BurnDelegate(BurnDelegate {}))
+                .init_authority(PluginAuthority::UpdateAuthority)
+                .invoke()?;
+        }
+
+        // Collection stats: total_staked + 1
+        update_total_staked(
+            &self.mpl_core_program.to_account_info(),
+            &self.collection.to_account_info(),
+            &self.user.to_account_info(),
+            &self.update_authority.to_account_info(),
+            &self.system_program.to_account_info(),
+            signer_seeds,
+            true,
+        )?;
 
         Ok(())
     }

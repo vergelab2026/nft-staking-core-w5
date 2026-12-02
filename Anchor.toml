@@ -6,7 +6,7 @@ resolution = true
 skip-lint = false
 
 [programs.localnet]
-nft_staking_core = "72Zim5YCQs4goV9mhSAJJwGL4ELgNjjmkKxWC3dSmgGZ"
+nft_staking_core = "E4SWnfisx65WVXyrC23cnVD1wW7qK5J3eNC37dMxJUXi"
 
 [registry]
 url = "https://api.apr.dev"

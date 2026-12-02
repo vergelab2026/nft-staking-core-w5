@@ -16,4 +16,10 @@ pub enum StakingError {
     FreezePeriodNotElapsed,
     #[msg("Overflow")]
     Overflow,
+    #[msg("Underflow")]
+    Underflow,
+    #[msg("Invalid attribute value")]
+    InvalidAttribute,
+    #[msg("No rewards to claim yet")]
+    NoRewardsToClaim,
 }

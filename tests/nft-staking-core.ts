@@ -4,11 +4,13 @@ import { NftStakingCore } from "../target/types/nft_staking_core";
 import { SystemProgram } from "@solana/web3.js";
 import { MPL_CORE_PROGRAM_ID } from "@metaplex-foundation/mpl-core";
 import { ASSOCIATED_TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID } from "@solana/spl-token";
+import { assert } from "chai";
 
 const MILLISECONDS_PER_DAY = 86400000;
 const POINTS_PER_STAKED_NFT_PER_DAY = 10_000_000;
 const FREEZE_PERIOD_IN_DAYS = 7;
 const TIME_TRAVEL_IN_DAYS = 8;
+const BURN_BONUS_DAYS = 30;
 
 describe("nft-staking-core", () => {
   // Configure the client to use the local cluster.
@@ -40,6 +42,50 @@ describe("nft-staking-core", () => {
     [Buffer.from("rewards"), config.toBuffer()],
     program.programId
   )[0];
+
+  // Rewards ATA of the test wallet
+  const userRewardsAta = getAssociatedTokenAddressSync(rewardsMint, provider.wallet.publicKey, false, TOKEN_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID);
+
+  // Accounts shared by unstake / claimRewards / burnStakedNft
+  const rewardAccounts = () => ({
+    user: provider.wallet.publicKey,
+    updateAuthority,
+    config,
+    rewardsMint,
+    userRewardsAta,
+    nft: nftKeypair.publicKey,
+    collection: collectionKeypair.publicKey,
+    mplCoreProgram: MPL_CORE_PROGRAM_ID,
+    systemProgram: SystemProgram.programId,
+    tokenProgram: TOKEN_PROGRAM_ID,
+    associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+  });
+
+  /**
+   * Read one Attribute value directly from the account bytes.
+   * Borsh stores a string as [4-byte length][bytes], so we search for "length + key"
+   * ("staked" and "staked_at" have different lengths, so they never mix up).
+   */
+  async function readAttribute(account: anchor.web3.PublicKey, key: string): Promise<string | null> {
+    const info = await provider.connection.getAccountInfo(account);
+    if (!info) return null;
+    const keyBytes = Buffer.from(key);
+    const lenBytes = Buffer.alloc(4);
+    lenBytes.writeUInt32LE(keyBytes.length);
+    const needle = Buffer.concat([lenBytes, keyBytes]);
+    const i = info.data.indexOf(needle);
+    if (i < 0) return null;
+    const valueStart = i + needle.length;
+    const valueLen = info.data.readUInt32LE(valueStart);
+    return info.data.subarray(valueStart + 4, valueStart + 4 + valueLen).toString();
+  }
+
+  async function rewardsBalance(): Promise<number> {
+    return (await provider.connection.getTokenAccountBalance(userRewardsAta)).value.uiAmount ?? 0;
+  }
+
+  // 1 day of rewards in UI units (mint has 6 decimals)
+  const ONE_DAY_UI = POINTS_PER_STAKED_NFT_PER_DAY / 1_000_000;
 
   it("Create a collection", async () => {
     const collectionName = "Test Collection";
@@ -110,6 +156,12 @@ describe("nft-staking-core", () => {
     console.log("\nYour transaction signature", tx);
   });
 
+  it("Collection shows total_staked = 1", async () => {
+    const totalStaked = await readAttribute(collectionKeypair.publicKey, "total_staked");
+    console.log("\ntotal_staked", totalStaked);
+    assert.equal(totalStaked, "1");
+  });
+
   /**
    * Helper function to advance time with surfnet_timeTravel RPC method
    * @param params - Time travel params (absoluteEpoch, absoluteSlot, or absoluteTimestamp)
@@ -134,34 +186,72 @@ describe("nft-staking-core", () => {
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
 
-  it("Time travel to the future", async () => {
-    // Advance time in milliseconds
-    const currentTimestamp = Date.now();
-    await advanceTime({ absoluteTimestamp: currentTimestamp + TIME_TRAVEL_IN_DAYS * MILLISECONDS_PER_DAY });
-    console.log("\nTime traveled in days", TIME_TRAVEL_IN_DAYS)
+  it("Time travel 8 days", async () => {
+    await advanceTime({ absoluteTimestamp: Date.now() + TIME_TRAVEL_IN_DAYS * MILLISECONDS_PER_DAY });
+    console.log("\nTime traveled in days", TIME_TRAVEL_IN_DAYS);
+  });
+
+  it("Claim rewards without unstaking", async () => {
+    const tx = await program.methods.claimRewards()
+    .accountsPartial(rewardAccounts())
+    .rpc();
+    console.log("\nYour transaction signature", tx);
+    const balance = await rewardsBalance();
+    console.log("User rewards balance", balance);
+    assert.equal(balance, TIME_TRAVEL_IN_DAYS * ONE_DAY_UI);
+    // The NFT is still staked (and still frozen)
+    assert.equal(await readAttribute(nftKeypair.publicKey, "staked"), "true");
+    assert.equal(await readAttribute(collectionKeypair.publicKey, "total_staked"), "1");
+  });
+
+  it("Time travel 8 more days (16 days in total)", async () => {
+    await advanceTime({ absoluteTimestamp: Date.now() + 2 * TIME_TRAVEL_IN_DAYS * MILLISECONDS_PER_DAY });
+    console.log("\nTime traveled in days", 2 * TIME_TRAVEL_IN_DAYS);
   });
 
   it("Unstake an NFT", async () => {
-    // Get the user rewards ATA account
-    const userRewardsAta = getAssociatedTokenAddressSync(rewardsMint, provider.wallet.publicKey, false, TOKEN_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID);
     const tx = await program.methods.unstake()
+    .accountsPartial(rewardAccounts())
+    .rpc();
+    console.log("\nYour transaction signature", tx);
+    const balance = await rewardsBalance();
+    console.log("User rewards balance", balance);
+    // claimed 8 days before + 8 new days now
+    assert.equal(balance, 2 * TIME_TRAVEL_IN_DAYS * ONE_DAY_UI);
+    assert.equal(await readAttribute(collectionKeypair.publicKey, "total_staked"), "0");
+  });
+
+  it("Stake the NFT again", async () => {
+    const tx = await program.methods.stake()
     .accountsPartial({
       user: provider.wallet.publicKey,
       updateAuthority,
       config,
-      rewardsMint,
-      userRewardsAta,
       nft: nftKeypair.publicKey,
       collection: collectionKeypair.publicKey,
-      mplCoreProgram: MPL_CORE_PROGRAM_ID,
       systemProgram: SystemProgram.programId,
-      tokenProgram: TOKEN_PROGRAM_ID,
-      associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+      mplCoreProgram: MPL_CORE_PROGRAM_ID,
     })
     .rpc();
     console.log("\nYour transaction signature", tx);
-    console.log("User rewards balance", (await provider.connection.getTokenAccountBalance(userRewardsAta)).value.uiAmount);
+    assert.equal(await readAttribute(collectionKeypair.publicKey, "total_staked"), "1");
   });
 
+  it("Burn the staked NFT for the bonus", async () => {
+    const before = await rewardsBalance();
+    const tx = await program.methods.burnStakedNft()
+    .accountsPartial(rewardAccounts())
+    .rpc();
+    console.log("\nYour transaction signature", tx);
+    const after = await rewardsBalance();
+    console.log("User rewards balance", after);
+    // staked again just now -> 0 days, so only the bonus is paid
+    assert.equal(after - before, BURN_BONUS_DAYS * ONE_DAY_UI);
+    assert.equal(await readAttribute(collectionKeypair.publicKey, "total_staked"), "0");
+    // A burned Core asset is left with at most 1 byte of data
+    const nftInfo = await provider.connection.getAccountInfo(nftKeypair.publicKey);
+    console.log("NFT data length after burn", nftInfo ? nftInfo.data.length : 0);
+    assert.isTrue(!nftInfo || nftInfo.data.length <= 1);
+  });
 
 });
